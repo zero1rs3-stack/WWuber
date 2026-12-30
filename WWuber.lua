@@ -88,6 +88,8 @@ local function store()
   if type(db.price) ~= "number" or db.price < MIN_PRICE then db.price = MIN_PRICE end
   if type(db.offering) ~= "boolean" then db.offering = false end
   if type(db.locks) ~= "table" then db.locks = {} end
+  if type(db.reports) ~= "table" then db.reports = {} end
+  if type(db.receipts) ~= "table" then db.receipts = {} end
   if type(db.pos) ~= "table" then db.pos = {} end
   if type(db.angle) ~= "number" then db.angle = 250 end
   if type(db.pinSize) ~= "number" then db.pinSize = PIN_DEFAULT end
@@ -205,6 +207,92 @@ local toggleWindow         -- (with the window below: opens or closes it)
 local toggleOptions        -- (with the options below: opens or closes them)
 local options              -- the options window
 local stopOffering         -- (with the advert below: stops offering, tells the others)
+local openJob              -- the customer's side of a job: { name, id, price, at } (for the receipt)
+local trade                -- the trade window being watched: { side, job, got, gave, both, at }
+
+-- Standing: short-payment reports and payment receipts -----------------------
+-- A customer is blocked only by the game's own trade window: a trade that
+-- completed with less gold than the price the customer was shown. A Warlock
+-- cannot mark anyone by hand (there is no such button or command), and it takes
+-- BLOCK_REPORTS different Warlocks to block a customer. A receipt the
+-- customer's own client sends for that job ("I paid the price") cancels a
+-- report, and reports expire after REPORT_TTL.
+
+local BLOCK_REPORTS = 3
+local REPORT_TTL = 14 * 24 * 3600   -- seconds a report counts
+local PAY_WAIT = 240                -- seconds to pay once the trade window has opened
+
+local function epoch()
+  if type(time) ~= "function" then return 0 end
+  local ok, t = pcall(time)
+  if ok and type(t) == "number" then return t end
+  return 0
+end
+
+function ns.AddReport(customer, id, rec)
+  if not db or type(customer) ~= "string" or customer == "" or type(id) ~= "string" then return end
+  if not (type(rec) == "table" and rec.by) then return end
+  db.reports[customer] = db.reports[customer] or {}
+  if db.reports[customer][id] then return end
+  db.reports[customer][id] = rec
+end
+
+local function addReceipt(customer, id, paid)
+  if not db or type(customer) ~= "string" or type(id) ~= "string" then return end
+  db.receipts[customer] = db.receipts[customer] or {}
+  db.receipts[customer][id] = tonumber(paid) or 0
+end
+
+-- The reports against a customer that still count: none older than REPORT_TTL,
+-- each Warlock once, and none the customer's own receipt shows was paid.
+local function validReports(customer, nowT)
+  local out, seen = {}, {}
+  if not (db and customer) then return out end
+  local reports = db.reports[customer]
+  if not reports then return out end
+  local receipts = db.receipts[customer] or {}
+  for id, r in pairs(reports) do
+    local owed = tonumber(r.owed) or 0
+    local claim = tonumber(receipts[id])
+    local fresh = nowT - (tonumber(r.at) or 0) <= REPORT_TTL
+    if fresh and not (claim and claim >= owed) and not seen[r.by] then
+      seen[r.by] = true
+      out[#out + 1] = r
+    end
+  end
+  return out
+end
+
+local function reportCount(customer)
+  return #validReports(customer, epoch())
+end
+
+local function isBlocked(customer)
+  return reportCount(customer) >= BLOCK_REPORTS
+end
+
+-- Record a short payment (or no payment) for a job and tell the other clients.
+local function sendReport(j, paid)
+  if not (j and j.name) or j.name == myName() then return end
+  local rec = { by = myName(), paid = math.max(tonumber(paid) or 0, 0), owed = math.max(tonumber(j.price) or 0, 0), at = epoch() }
+  local id = tostring(j.id or rec.at)
+  ns.AddReport(j.name, id, rec)
+  broadcast(string.format("RP|%s|%s|%d|%d|%d", j.name, id, rec.paid, rec.owed, rec.at))
+end
+
+-- What the game says about the trade window (never what another addon says).
+local function coins(fn)
+  if type(fn) ~= "function" then return 0 end
+  local ok, m = pcall(fn)
+  if not ok then return 0 end
+  return tonumber(plain(m)) or 0
+end
+
+local function readTrade()
+  if not trade then return end
+  trade.got = coins(GetTargetTradeMoney)   -- what the other side put in
+  trade.gave = coins(GetPlayerTradeMoney)  -- what I put in
+end
 
 -- The Warlock's button -------------------------------------------------------
 -- One secure button, three things it does: invite (a plain call), summon (the
@@ -265,11 +353,16 @@ local function refresh()
   local n = refreshList()
 
   if not job then
+    local reports = me and reportCount(me) or 0
     if pending then
       status = "Waiting for " .. pending.name .. " to summon you..."
     elseif warlock then
       status = db.offering and ("Your pin is on the map, " .. (db.price > 0 and money(db.price) or "free") .. ".")
         or "Offering is off: nobody sees you on the map."
+    elseif reports >= BLOCK_REPORTS then
+      status = "Blocked for unpaid summons: " .. reports .. " reports."
+    elseif reports > 0 then
+      status = "Unpaid summons reported: " .. reports .. " of " .. BLOCK_REPORTS .. "."
     elseif n == 0 then
       status = "No Warlock is offering a summon right now."
     else
@@ -371,17 +464,35 @@ local function watchJob(now)
       job.stage, job.at = "summon", now
       refresh()
     end
+  elseif job.stage == "trade" then
+    -- the trade window has been open a while and no payment came: a report
+    if job.tradeOpenedAt and now - job.tradeOpenedAt > PAY_WAIT then
+      sendReport(job, 0)
+      say(job.name .. " did not pay.")
+      job = nil
+      refresh()
+    end
   end
 end
 
 -- A request from a player who clicked this Warlock's pin.
-local function acceptRequest(name)
+-- The price is the one the customer was shown when they asked: that is the
+-- price they owe, whatever the Warlock has set since.
+local function acceptRequest(name, id, price)
   if not isWarlock() or type(name) ~= "string" or name == "" then return end
   if job then
     if job.name ~= name then say("Busy with " .. job.name .. ". /wwuber cancel to drop them.") end
     return
   end
-  job = { name = name, stage = "invite", at = GetTime() }
+  if isBlocked(name) then
+    local n = reportCount(name)
+    send("BL|" .. n, "WHISPER", name)
+    say(name .. " is blocked from WWuber (" .. n .. " unpaid summons reported).")
+    return
+  end
+  local owed = tonumber(price)
+  if not owed or owed < 0 then owed = db.price end
+  job = { name = name, stage = "invite", at = GetTime(), id = id or tostring(epoch()), price = owed }
   toggleWindow(true)   -- the Warlock sees the button at once
   say(name .. " wants a summon. Click Invite.")
 end
@@ -434,11 +545,14 @@ function ns.Request(name)
   if pending and pending.name == name and GetTime() - pending.at < 10 then return end
   if job and job.name == name then return end
   local w = db.locks[name]
-  pending = { name = name, at = GetTime() }
+  local price = (w and tonumber(w.price)) or db.price or 0
+  local id = tostring(epoch())
+  pending = { name = name, at = GetTime(), id = id }
+  openJob = { name = name, id = id, price = price, at = epoch() }
   local map, x, y = here()
   if map then pending.map, pending.x, pending.y = map, x, y end
-  send("RQ", "WHISPER", name)
-  say("Asked " .. name .. " for a summon" .. (w and w.price and w.price > 0 and (" (" .. money(w.price) .. ")") or "")
+  send(string.format("RQ|%s|%d", id, price), "WHISPER", name)
+  say("Asked " .. name .. " for a summon" .. (price > 0 and (" (" .. money(price) .. ")") or "")
     .. ". Waiting for the invite.")
 end
 
@@ -992,7 +1106,7 @@ end
 
 local function receive(msg, sender)
   if type(msg) ~= "string" or type(sender) ~= "string" then return end
-  local kind, a, b, c, d = strsplit("|", msg)
+  local kind, a, b, c, d, e = strsplit("|", msg)
   if kind == "A" then
     if sender == me then return end
     local price, map, x, y = tonumber(a), tonumber(b), tonumber(c), tonumber(d)
@@ -1008,12 +1122,84 @@ local function receive(msg, sender)
       if windowOpen then refresh() end
     end
   elseif kind == "RQ" then
-    acceptRequest(sender)
+    acceptRequest(sender, a, tonumber(b))
   elseif kind == "AR" then
     if job and job.name == sender and (job.stage == "summon" or job.stage == "waiting") then
       job.stage, job.at = "trade", GetTime()
       refresh()
       say(sender .. " has arrived. Click Trade.")
+    end
+  elseif kind == "RP" then
+    -- a Warlock's report of a short payment: the sender is the Warlock
+    if sender ~= a then
+      ns.AddReport(a, b, { by = sender, paid = tonumber(c) or 0, owed = tonumber(d) or 0, at = tonumber(e) or epoch() })
+      if windowOpen then refresh() end
+    end
+  elseif kind == "PY" then
+    -- a customer's own receipt for a job: what they paid (the sender is the customer)
+    addReceipt(sender, b, tonumber(c))
+    if windowOpen then refresh() end
+  elseif kind == "BL" then
+    say("You are blocked from WWuber: " .. tostring(tonumber(a) or "?") .. " unpaid summons reported.")
+  end
+end
+
+-- The trade window: the only evidence a customer paid ---------------------------
+
+local function tradeAmount(t)
+  local net = t.side == "driver" and ((t.got or 0) - (t.gave or 0)) or ((t.gave or 0) - (t.got or 0))
+  return math.max(net, 0)
+end
+
+-- The trade happened: paid in full, short, or (for the customer) a receipt.
+local function tradeDone(t)
+  local j, net = t.job, tradeAmount(t)
+  if t.side == "driver" then
+    if job == j then job = nil refresh() end
+    if net >= (j.price or 0) then
+      say(j.name .. " paid " .. money(net) .. ".")
+    else
+      sendReport(j, net)
+      say(j.name .. " paid " .. money(net) .. " of " .. money(j.price or 0) .. ".")
+    end
+  else
+    if openJob == j then openJob = nil end
+    broadcast(string.format("PY|%s|%s|%d|%d", j.name, j.id, net, j.price or 0))
+    if net >= (j.price or 0) then say("Paid " .. money(net) .. " to " .. j.name .. ".") end
+  end
+end
+
+local function tradeClosed()
+  local t = trade
+  trade = nil
+  if t then
+    if t.both or t.complete or tradeAmount(t) > 0 then
+      tradeDone(t)
+      return
+    end
+    -- the window closed without a completed trade: the job stays, they may pay in a second trade
+    if t.side == "driver" then say(t.name .. " closed the trade.") else say("The trade closed without a payment.") end
+    return
+  end
+  -- a trade we were not following
+  if job and job.stage == "trade" then
+    local name = job.name
+    job = nil
+    refresh()
+    say("Trade with " .. name .. " closed.")
+  end
+end
+
+-- Tell the others the reports this Warlock made lately (for clients that were away).
+local function gossipReports()
+  if not (db and me) then return end
+  local t, n = epoch(), 0
+  for customer, list in pairs(db.reports) do
+    for id, r in pairs(list) do
+      if r.by == me and t - (tonumber(r.at) or 0) <= REPORT_TTL and n < 20 then
+        n = n + 1
+        broadcast(string.format("RP|%s|%s|%d|%d|%d", customer, id, r.paid or 0, r.owed or 0, r.at or 0))
+      end
     end
   end
 end
@@ -1038,6 +1224,7 @@ local function handle(event, ...)
     buildPanel()
     buildMinimapButton()
     refresh()
+    C_Timer.After(5, gossipReports)   -- reports this Warlock made, for clients that were away
   elseif event == "PLAYER_ENTERING_WORLD" then
     local isInitial, isReload = ...
     advertAt = 0   -- a new zone (or a login): the pin goes out at once
@@ -1051,13 +1238,32 @@ local function handle(event, ...)
   elseif event == "PLAYER_REGEN_ENABLED" then
     if not panel then buildPanel() end
     if dirty then refresh() end
-  elseif event == "TRADE_CLOSED" then
-    if job and job.stage == "trade" then
-      local name = job.name
-      job = nil
-      refresh()
-      say("Trade with " .. name .. " closed.")
+  elseif event == "TRADE_SHOW" then
+    trade = nil
+    local partner = plain(UnitName("NPC"))
+    if job and job.stage == "trade" and partner == job.name then
+      trade = { side = "driver", job = job, name = job.name, at = GetTime() }
+      job.tradeOpenedAt = job.tradeOpenedAt or GetTime()
+      readTrade()
+    elseif openJob and partner == openJob.name then
+      trade = { side = "customer", job = openJob, name = openJob.name, at = GetTime() }
+      readTrade()
     end
+  elseif event == "TRADE_MONEY_CHANGED" or event == "PLAYER_TRADE_MONEY" then
+    readTrade()
+  elseif event == "TRADE_ACCEPT_UPDATE" then
+    local mine, theirs = ...
+    mine, theirs = tonumber(plain(mine)) or 0, tonumber(plain(theirs)) or 0
+    if trade then
+      trade.mine, trade.theirs = mine, theirs
+      if mine == 1 and theirs == 1 then trade.both = true end
+    end
+    readTrade()
+  elseif event == "TRADE_CLOSED" then
+    tradeClosed()
+  elseif event == "UI_INFO_MESSAGE" then
+    local _, text = ...
+    if trade and type(ERR_TRADE_COMPLETE) == "string" and text == ERR_TRADE_COMPLETE then trade.complete = true end
   elseif event == "GROUP_ROSTER_UPDATE" then
     if job then watchJob(GetTime()) end
   end
@@ -1070,7 +1276,12 @@ frame:RegisterEvent("PLAYER_ENTERING_WORLD")
 frame:RegisterEvent("PLAYER_LOGOUT")
 frame:RegisterEvent("CHAT_MSG_ADDON")
 frame:RegisterEvent("PLAYER_REGEN_ENABLED")
+frame:RegisterEvent("TRADE_SHOW")
+frame:RegisterEvent("TRADE_MONEY_CHANGED")
+frame:RegisterEvent("PLAYER_TRADE_MONEY")
+frame:RegisterEvent("TRADE_ACCEPT_UPDATE")
 frame:RegisterEvent("TRADE_CLOSED")
+frame:RegisterEvent("UI_INFO_MESSAGE")
 frame:RegisterEvent("GROUP_ROSTER_UPDATE")
 frame:SetScript("OnEvent", function(_, event, ...)
   local ok, err = pcall(handle, event, ...)
@@ -1105,6 +1316,14 @@ driver:SetScript("OnUpdate", function(_, dt)
       if windowOpen then refresh() end
     end
     if windowOpen then refreshList() end
+    -- reports past their time no longer count: drop them
+    local nowT = epoch()
+    for customer, list in pairs(db.reports) do
+      for id, r in pairs(list) do
+        if nowT - (tonumber(r.at) or 0) > REPORT_TTL then list[id] = nil end
+      end
+      if next(list) == nil then db.reports[customer] = nil end
+    end
     if db.offering and isWarlock() then
       if now - advertAt >= ADVERT_EVERY then advertAt = now advertise() end
       if not channelId() and now - joinAt >= 30 then joinAt = now joinChannel() end
