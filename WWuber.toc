@@ -2,7 +2,7 @@
 ## Title: WWuber
 ## Notes: Warlocks offer summons to where they stand. Click the WWuber button on the minimap (or /wwuber): pick a Warlock from the list or on the map, hover for the price, click to ask. Warlocks: one button invites, summons and trades.
 ## Author: WWuber
-## Version: 1.4.0
+## Version: 1.6.1
 ## IconTexture: Interface\Icons\Spell_Shadow_SummonVoidWalker
 ## AddonCompartmentFunc: WWuber_OnAddonCompartmentClick
 ## AddonCompartmentFuncOnEnter: WWuber_OnAddonCompartmentEnter

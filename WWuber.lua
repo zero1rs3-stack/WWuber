@@ -38,6 +38,15 @@ local function plain(v)
   return v
 end
 
+-- Nothing automatic goes to the chat frame: the window's status line says it.
+-- (say() below is only for what the player asked for with a /wwuber command.)
+local news, newsAt = nil, 0
+local refresh                  -- (with the window below)
+local function tell(text)
+  news, newsAt = text, GetTime()
+  if refresh then refresh() end
+end
+
 local function say(text)
   local line = "|cff9d5cffWWuber|r " .. tostring(text)
   local f = DEFAULT_CHAT_FRAME
@@ -96,7 +105,15 @@ local function store()
   if db.pinSize < PIN_MIN then db.pinSize = PIN_MIN end
   if db.pinSize > PIN_MAX then db.pinSize = PIN_MAX end
   if type(db.minimapSize) ~= "number" then db.minimapSize = 31 end
+  if type(db.greet) ~= "string" then db.greet = "Summoning you now - please click the portal." end
   return db
+end
+
+-- A whisper is one line: the line breaks of the message text box become spaces.
+local function greetLine()
+  local text = tostring(db and db.greet or "")
+  text = text:gsub("%s*\n%s*", " ")
+  return (text:gsub("^%s+", ""):gsub("%s+$", ""))
 end
 
 local me
@@ -140,11 +157,25 @@ local function inGroupWith(name)
 end
 
 -- The WWuber channel and addon messages --------------------------------------
+-- WWuber stays out of the default chat: the channel is joined late (so it never
+-- takes the /1 the game's own channels have), it is taken out of the chat
+-- frames, and the game's own lines about it are filtered away.
+
+local online = { names = nil, at = 0, listing = false, list = {}, seen = {} }
+local loginAt, joinAt = 0, 0
+local JOIN_AFTER = 12    -- seconds after login before joining: the game joins General and Trade first
 
 local function channelId()
   if type(GetChannelName) ~= "function" then return nil end
   local ok, id = pcall(GetChannelName, CHANNEL)
   return ok and type(id) == "number" and id > 0 and id or nil
+end
+
+-- Whether a channel line (the 4th field, the 9th field or the number) is ours.
+local function isOurs(name4, number8, name9)
+  if type(name4) == "string" and name4:find(CHANNEL, 1, true) then return true end
+  if type(name9) == "string" and name9:find(CHANNEL, 1, true) then return true end
+  return number8 ~= nil and tonumber(number8) == channelId()
 end
 
 -- Take the channel out of the chat frames (the player stays in the channel).
@@ -162,12 +193,33 @@ local function hideChannel()
   end
 end
 
+-- The game's own lines about our channel never reach the chat frame.
+local addFilter = (ChatFrameUtil and ChatFrameUtil.AddMessageEventFilter) or ChatFrame_AddMessageEventFilter
+if type(addFilter) == "function" then
+  pcall(addFilter, "CHAT_MSG_CHANNEL_LIST", function(_, _, _, _, _, name4, _, _, _, number8, name9)
+    return online.listing and isOurs(plain(name4), plain(number8), plain(name9)) or false
+  end)
+  local function notice(_, _, _, _, _, name4, _, _, _, _, name9)
+    return isOurs(plain(name4), nil, plain(name9))
+  end
+  pcall(addFilter, "CHAT_MSG_CHANNEL_NOTICE", notice)
+  pcall(addFilter, "CHAT_MSG_CHANNEL_NOTICE_USER", notice)
+end
+
 local function joinChannel()
   if channelId() then return end
+  if loginAt == 0 or GetTime() - loginAt < JOIN_AFTER then return end
   local join = JoinChannelByName or JoinTemporaryChannel
   if type(join) ~= "function" then return end
   pcall(join, CHANNEL)
   C_Timer.After(1, hideChannel)
+  -- never hold /1: if the game gave our channel the first slot, give it back and try again later
+  C_Timer.After(2, function()
+    if channelId() == 1 then
+      if type(LeaveChannelByName) == "function" then pcall(LeaveChannelByName, CHANNEL) end
+      joinAt = GetTime()
+    end
+  end)
 end
 
 local function send(text, chatType, target)
@@ -201,7 +253,7 @@ local panel, button
 local dirty        -- the button's attributes wait for the fight to end
 local windowOpen = false   -- the WWuber window is open
 local rows, ROWS = {}, 7   -- the list of Warlocks offering a summon
-local advertAt, joinAt = 0, 0
+local advertAt = 0
 local refreshList          -- (with the window below: fills the list)
 local toggleWindow         -- (with the window below: opens or closes it)
 local toggleOptions        -- (with the options below: opens or closes them)
@@ -209,6 +261,7 @@ local options              -- the options window
 local stopOffering         -- (with the advert below: stops offering, tells the others)
 local openJob              -- the customer's side of a job: { name, id, price, at } (for the receipt)
 local trade                -- the trade window being watched: { side, job, got, gave, both, at }
+local tradeReady           -- (with the trade below: the gold in the window covers the price)
 
 -- Standing: short-payment reports and payment receipts -----------------------
 -- A customer is blocked only by the game's own trade window: a trade that
@@ -311,7 +364,7 @@ local function applyButton()
   end
 end
 
-local function refresh()
+refresh = function()
   if not panel or not db then return end
   local warlock = isWarlock()
 
@@ -328,8 +381,18 @@ local function refresh()
       status = job.name .. " is being summoned..."
       text = "Summoning..."
     elseif job.stage == "trade" then
-      status = job.name .. " has arrived: click to open the trade"
-      text = "Trade " .. job.name
+      local mine = trade and trade.side == "driver" and trade.job == job
+      local got = mine and math.max((trade.got or 0) - (trade.gave or 0), 0) or nil
+      if tradeReady(job) then
+        status = job.name .. " put in " .. money(got) .. ": click to accept the trade"
+        text = "Accept trade (" .. money(got) .. ")"
+      elseif got then
+        status = job.name .. " has the trade window open: " .. money(got) .. " of " .. money(job.price or 0)
+        text = "Trade " .. job.name
+      else
+        status = job.name .. " has arrived: click to open the trade"
+        text = "Trade " .. job.name
+      end
     end
   end
   button:SetText(text)
@@ -369,6 +432,7 @@ local function refresh()
       status = "Click a Warlock below to ask for a summon."
     end
   end
+  if news and not job and GetTime() - newsAt < 12 then status = news end
   panel.status:SetText(status)
 
   -- where the list sits: under the Warlock's own controls, or at the top
@@ -387,9 +451,9 @@ end
 
 local function invite(name)
   local inviteUnit = (C_PartyInfo and C_PartyInfo.InviteUnit) or InviteUnit
-  if type(inviteUnit) ~= "function" then say("This client cannot invite from an addon.") return false end
+  if type(inviteUnit) ~= "function" then tell("This client cannot invite from an addon.") return false end
   local ok, err = pcall(inviteUnit, name)
-  if not ok then say("Invite failed: " .. tostring(err)) end
+  if not ok then tell("Invite failed: " .. tostring(err)) end
   return ok
 end
 
@@ -409,17 +473,17 @@ local function unitOf(name)
 end
 
 local function startTrade(name)
-  if type(InitiateTrade) ~= "function" then say("This client cannot trade from an addon.") return end
+  if type(InitiateTrade) ~= "function" then tell("This client cannot trade from an addon.") return end
   local unit = unitOf(name)
   if type(CheckInteractDistance) == "function" and unit then
     local ok, near = pcall(CheckInteractDistance, unit, 2) -- 2 = trade distance
     if ok and plain(near) == false then
-      say(name .. " is too far to trade. Wait until they stand next to you.")
+      tell(name .. " is too far to trade. Wait until they stand next to you.")
       return
     end
   end
   local ok, err = pcall(InitiateTrade, unit)
-  if not ok then say("Trade failed: " .. tostring(err)) end
+  if not ok then tell("Trade failed: " .. tostring(err)) end
 end
 
 -- A click on the button: the state moves on, the button follows next frame
@@ -432,8 +496,20 @@ local function preClick()
     invite(job.name)
   elseif job.stage == "summon" then
     job.stage, job.at = "waiting", GetTime()
+    -- the Warlock's own word to the customer (Options): said as the summon starts
+    local text = greetLine()
+    if text ~= "" and type(SendChatMessage) == "function" then
+      pcall(SendChatMessage, text, "WHISPER", nil, job.name)
+    end
   elseif job.stage == "trade" then
-    startTrade(job.name)
+    if tradeReady(job) then
+      if type(AcceptTrade) == "function" then
+        local ok, err = pcall(AcceptTrade)
+        if not ok then tell("Accept failed: " .. tostring(err)) end
+      end
+    else
+      startTrade(job.name)
+    end
   end
   C_Timer.After(0, refresh)
 end
@@ -443,7 +519,7 @@ local function dropJob(why)
   if not name then return end
   job = nil
   refresh()
-  if why then say(why:format(name)) end
+  if why then tell(why:format(name)) end
 end
 
 local function watchJob(now)
@@ -453,7 +529,6 @@ local function watchJob(now)
     if inGroupWith(job.name) then
       job.stage, job.at = "summon", now
       refresh()
-      say(job.name .. " joined the group. Click Summon.")
     elseif now - job.at > INVITE_TTL then
       dropJob("%s did not accept the invite.")
     end
@@ -468,7 +543,7 @@ local function watchJob(now)
     -- the trade window has been open a while and no payment came: a report
     if job.tradeOpenedAt and now - job.tradeOpenedAt > PAY_WAIT then
       sendReport(job, 0)
-      say(job.name .. " did not pay.")
+      tell(job.name .. " did not pay.")
       job = nil
       refresh()
     end
@@ -481,20 +556,19 @@ end
 local function acceptRequest(name, id, price)
   if not isWarlock() or type(name) ~= "string" or name == "" then return end
   if job then
-    if job.name ~= name then say("Busy with " .. job.name .. ". /wwuber cancel to drop them.") end
+    if job.name ~= name then tell("Busy with " .. job.name .. ". /wwuber cancel to drop them.") end
     return
   end
   if isBlocked(name) then
     local n = reportCount(name)
     send("BL|" .. n, "WHISPER", name)
-    say(name .. " is blocked from WWuber (" .. n .. " unpaid summons reported).")
+    tell(name .. " is blocked from WWuber (" .. n .. " unpaid summons reported).")
     return
   end
   local owed = tonumber(price)
   if not owed or owed < 0 then owed = db.price end
   job = { name = name, stage = "invite", at = GetTime(), id = id or tostring(epoch()), price = owed }
   toggleWindow(true)   -- the Warlock sees the button at once
-  say(name .. " wants a summon. Click Invite.")
 end
 
 
@@ -506,7 +580,7 @@ local function arrived()
   pending = nil
   if not name then return end
   send("AR", "WHISPER", name)
-  say("Summoned! " .. name .. " will open the trade window.")
+  tell("Summoned! " .. name .. " will open the trade window.")
 end
 
 local sampleAt = 0
@@ -515,7 +589,7 @@ local function watchPending(now)
   if now - pending.at > PENDING_TTL then
     local name = pending.name
     pending = nil
-    say("No summon came from " .. name .. ".")
+    tell("No summon came from " .. name .. ".")
     return
   end
   if now < sampleAt + 1 then return end
@@ -552,8 +626,6 @@ function ns.Request(name)
   local map, x, y = here()
   if map then pending.map, pending.x, pending.y = map, x, y end
   send(string.format("RQ|%s|%d", id, price), "WHISPER", name)
-  say("Asked " .. name .. " for a summon" .. (price > 0 and (" (" .. money(price) .. ")") or "")
-    .. ". Waiting for the invite.")
 end
 
 
@@ -619,8 +691,20 @@ function WWuberPinMixin:OnLoad()
   if self.Icon then
     self.Icon:SetTexture(ICON)
     self.Icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
-    -- a circle, not a square: the game's own round alpha mask (square if the client has none)
-    if self.Icon.SetMask then pcall(self.Icon.SetMask, self.Icon, "Interface\\CharacterFrame\\TempPortraitAlphaMask") end
+    -- a circle, not a square: the game's own round alpha mask, put on as a mask texture
+    local MASK = "Interface\\CharacterFrame\\TempPortraitAlphaMask"
+    local ok, mask = false, nil
+    if self.CreateMaskTexture and self.Icon.AddMaskTexture then
+      ok, mask = pcall(self.CreateMaskTexture, self)
+    end
+    if ok and mask then
+      mask:SetTexture(MASK, "CLAMPTOBLACKADDITIVE", "CLAMPTOBLACKADDITIVE")
+      mask:SetAllPoints(self.Icon)
+      pcall(self.Icon.AddMaskTexture, self.Icon, mask)
+      self.mask = mask
+    elseif self.Icon.SetMask then
+      pcall(self.Icon.SetMask, self.Icon, MASK)
+    end
   end
 end
 
@@ -765,21 +849,21 @@ end
 local function applyPrice()
   local text = panel.price:GetText() or ""
   local price = parseMoney(text)
+  news = nil
   if not price then
-    if not text:match("^%s*$") then say("Type a price like 10g or 5g 50s.") end
+    if not text:match("^%s*$") then tell("Type a price like 10g or 5g 50s.") end
     panel.price:SetText(db.price > 0 and money(db.price) or "")
     return
   end
   if not isWarlock() then return end
   if price < MIN_PRICE then
     price = MIN_PRICE
-    say("The lowest price is 50s.")
+    tell("The lowest price is 50s.")
   end
   panel.price:SetText(money(price))
   if price == db.price and db.offering then return end   -- nothing new
   db.price, db.offering, advertAt = price, true, 0
   refresh()
-  say("Offering summons for " .. money(price) .. ".")
 end
 
 -- The window's look: a dark plate with a thin violet border.
@@ -868,6 +952,7 @@ local function buildPanel()
   panel.offer.label:SetText("Offer summons")
   panel.offer:SetScript("OnClick", function()
     if not isWarlock() then return end
+    news = nil
     if db.offering then
       stopOffering()
     else
@@ -905,7 +990,7 @@ local function buildPanel()
   button:SetScript("PreClick", function(_, mouseButton, down)
     if down then return end
     local ok, err = pcall(preClick)
-    if not ok then say("error: " .. tostring(err)) end
+    if not ok then tell("error: " .. tostring(err)) end
   end)
 
   panel.listTitle = panel:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
@@ -1014,13 +1099,75 @@ local function buildMinimapButton()
   applyMinimapSize()
 end
 
+-- Who is online with WWuber -----------------------------------------------------
+-- Every WWuber client joins the WWuber channel at login, so the game's member
+-- list of that channel (what /chatlist asks for) is how many WWuber users are
+-- online. The game only answers that on a click, so it is asked when Options is
+-- opened, and the number is kept for a while.
+
+local ONLINE_FRESH = 60   -- seconds before a fetched list is asked for again
+local ONLINE_WAIT = 4     -- seconds to gather the list lines (the server can be slow)
+
+local function refreshOnlineText()
+  if not (options and options.online) then return end
+  local offering, now = 0, GetTime()
+  if db then
+    for _, l in pairs(db.locks) do
+      if now - (l.at or 0) <= LOCK_TTL then offering = offering + 1 end
+    end
+  end
+  local n = online.names and #online.names or nil
+  local text = n and ("Online: " .. n) or "Online: ..."
+  if offering > 0 then text = text .. "   (" .. offering .. " offering)" end
+  options.online:SetText(text)
+end
+
+-- Called on a click (Options opened): ask the game for the channel's members.
+local function requestOnline()
+  if type(ListChannelByName) ~= "function" or online.listing then return end
+  if C_ChatInfo and C_ChatInfo.InChatMessagingLockdown and C_ChatInfo.InChatMessagingLockdown() then return end
+  local now = GetTime()
+  if online.names and now - online.at < ONLINE_FRESH then return end
+  if not channelId() then joinChannel() return end
+  online.listing, online.list, online.seen = true, {}, {}
+  pcall(ListChannelByName, CHANNEL)
+  C_Timer.After(ONLINE_WAIT, function()
+    online.listing = false
+    if #online.list > 0 then online.names, online.at = online.list, GetTime() end
+    refreshOnlineText()
+  end)
+end
+
+-- A line of the channel member list ("*Owner, Name, @Moderator"): names, once each.
+local function channelList(text, name4, number8, name9)
+  if not online.listing or type(text) ~= "string" then return end
+  if not isOurs(name4, number8, name9) then return end
+  for entry in text:gmatch("[^,]+") do
+    local name = entry:gsub("^%s+", ""):gsub("%s+$", ""):gsub("^[%*@]+", "")
+    name = name:gsub("%-[^%-]+$", "")
+    if name ~= "" and not online.seen[name] then
+      online.seen[name] = true
+      online.list[#online.list + 1] = name
+    end
+  end
+end
+
 -- Options: the size of the map pins and of the minimap button -----------------
+
+-- The word a Warlock types in Options, whispered to the customer when Summon is pressed.
+local function saveGreet()
+  if not (options and options.greet and db) then return end
+  local text = (options.greet:GetText() or ""):gsub("\r", "")
+  text = text:gsub("^%s+", ""):gsub("%s+$", "")
+  if text == db.greet then return end
+  db.greet = text
+end
 
 local function buildOptions()
   if options or not panel then return end
   if InCombatLockdown and InCombatLockdown() then return end
   options = CreateFrame("Frame", "WWuberOptions", UIParent, "BackdropTemplate")
-  options:SetSize(250, 150)
+  options:SetSize(250, 240)
   options:SetPoint("TOPLEFT", panel, "TOPRIGHT", 8, 0)
   options:SetFrameStrata("MEDIUM")
   options:EnableMouse(true)
@@ -1070,6 +1217,42 @@ local function buildOptions()
 
   options.pinSlider = slider("WWuberPinSizeSlider", "Map pin size", "pinSize", PIN_MIN, PIN_MAX, -46, ns.RefreshMap)
   options.minimapSlider = slider("WWuberMinimapSizeSlider", "Minimap button size", "minimapSize", 20, 48, -96, applyMinimapSize)
+
+  -- the Warlock's own word to the customer, said when Summon is pressed: a text box,
+  -- a full sentence or two wrapped over several lines
+  options.greetLabel = options:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+  options.greetLabel:SetPoint("TOPLEFT", options, "TOPLEFT", 16, -140)
+  options.greetLabel:SetText("Message to the customer when you press Summon:")
+  options.greet = CreateFrame("EditBox", "WWuberGreet", options, "BackdropTemplate")
+  options.greet:SetSize(218, 62)
+  options.greet:SetPoint("TOPLEFT", options, "TOPLEFT", 16, -156)
+  options.greet:SetMultiLine(true)
+  options.greet:SetAutoFocus(false)
+  options.greet:SetMaxLetters(255)
+  options.greet:EnableMouse(true)
+  options.greet:SetFontObject("ChatFontNormal")
+  options.greet:SetTextInsets(6, 6, 5, 5)
+  options.greet:SetJustifyH("LEFT")
+  options.greet:SetJustifyV("TOP")
+  if options.greet.SetBackdrop then
+    options.greet:SetBackdrop({
+      bgFile = "Interface\\Buttons\\WHITE8X8",
+      edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+      edgeSize = 10,
+      insets = { left = 3, right = 3, top = 3, bottom = 3 },
+    })
+    options.greet:SetBackdropColor(0.02, 0.02, 0.035, 0.95)
+    if options.greet.SetBackdropBorderColor then options.greet:SetBackdropBorderColor(0.4, 0.35, 0.55, 0.9) end
+  end
+  options.greet:SetScript("OnTextChanged", function() saveGreet() end)
+  options.greet:SetScript("OnEditFocusLost", function() saveGreet() end)
+  options.greet:SetScript("OnEscapePressed", function(self) saveGreet() self:ClearFocus() end)
+
+  -- one short line: who is on the WWuber channel now
+  options.online = options:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  options.online:SetPoint("TOPLEFT", options, "TOPLEFT", 16, -226)
+  options.online:SetTextColor(0.78, 0.78, 0.84)
+  options.online:SetText("Online: ...")
 end
 
 toggleOptions = function(open)
@@ -1077,7 +1260,14 @@ toggleOptions = function(open)
   if not options then return end
   local show
   if open == nil then show = not options:IsShown() else show = open and true or false end
-  if show then options:Show() else options:Hide() end
+  if show then
+    options:Show()
+    if options.greet and db then options.greet:SetText(db.greet or "") end
+    refreshOnlineText()
+    requestOnline()
+  else
+    options:Hide()
+  end
 end
 
 
@@ -1090,7 +1280,6 @@ stopOffering = function(quiet)
   db.offering = false
   if was then broadcast("E") end
   refresh()
-  if not quiet then say("Stopped offering summons.") end
 end
 
 local function advertise()
@@ -1127,7 +1316,6 @@ local function receive(msg, sender)
     if job and job.name == sender and (job.stage == "summon" or job.stage == "waiting") then
       job.stage, job.at = "trade", GetTime()
       refresh()
-      say(sender .. " has arrived. Click Trade.")
     end
   elseif kind == "RP" then
     -- a Warlock's report of a short payment: the sender is the Warlock
@@ -1140,7 +1328,7 @@ local function receive(msg, sender)
     addReceipt(sender, b, tonumber(c))
     if windowOpen then refresh() end
   elseif kind == "BL" then
-    say("You are blocked from WWuber: " .. tostring(tonumber(a) or "?") .. " unpaid summons reported.")
+    tell("You are blocked from WWuber: " .. tostring(tonumber(a) or "?") .. " unpaid summons reported.")
   end
 end
 
@@ -1151,21 +1339,30 @@ local function tradeAmount(t)
   return math.max(net, 0)
 end
 
+-- The driver's side: the customer's gold in the open trade window covers the
+-- price, so the button can accept the trade.
+tradeReady = function(j)
+  if not (j and trade) then return false end
+  if trade.side ~= "driver" or trade.job ~= j then return false end
+  local net = tradeAmount(trade)
+  return net > 0 and net >= (j.price or 0)
+end
+
 -- The trade happened: paid in full, short, or (for the customer) a receipt.
 local function tradeDone(t)
   local j, net = t.job, tradeAmount(t)
   if t.side == "driver" then
     if job == j then job = nil refresh() end
     if net >= (j.price or 0) then
-      say(j.name .. " paid " .. money(net) .. ".")
+      tell(j.name .. " paid " .. money(net) .. ".")
     else
       sendReport(j, net)
-      say(j.name .. " paid " .. money(net) .. " of " .. money(j.price or 0) .. ".")
+      tell(j.name .. " paid " .. money(net) .. " of " .. money(j.price or 0) .. ".")
     end
   else
     if openJob == j then openJob = nil end
     broadcast(string.format("PY|%s|%s|%d|%d", j.name, j.id, net, j.price or 0))
-    if net >= (j.price or 0) then say("Paid " .. money(net) .. " to " .. j.name .. ".") end
+    if net >= (j.price or 0) then tell("Paid " .. money(net) .. " to " .. j.name .. ".") end
   end
 end
 
@@ -1178,7 +1375,7 @@ local function tradeClosed()
       return
     end
     -- the window closed without a completed trade: the job stays, they may pay in a second trade
-    if t.side == "driver" then say(t.name .. " closed the trade.") else say("The trade closed without a payment.") end
+    if t.side == "driver" then tell(t.name .. " closed the trade.") else tell("The trade closed without a payment.") end
     return
   end
   -- a trade we were not following
@@ -1186,7 +1383,7 @@ local function tradeClosed()
     local name = job.name
     job = nil
     refresh()
-    say("Trade with " .. name .. " closed.")
+    tell("Trade with " .. name .. " closed.")
   end
 end
 
@@ -1219,7 +1416,7 @@ local function handle(event, ...)
     store()
     myName()
     registerPrefix()
-    joinChannel()
+    loginAt, joinAt = GetTime(), GetTime()   -- joined a little later: after the game's own channels
     ns.InstallMap()
     buildPanel()
     buildMinimapButton()
@@ -1245,12 +1442,14 @@ local function handle(event, ...)
       trade = { side = "driver", job = job, name = job.name, at = GetTime() }
       job.tradeOpenedAt = job.tradeOpenedAt or GetTime()
       readTrade()
+      refresh()
     elseif openJob and partner == openJob.name then
       trade = { side = "customer", job = openJob, name = openJob.name, at = GetTime() }
       readTrade()
     end
   elseif event == "TRADE_MONEY_CHANGED" or event == "PLAYER_TRADE_MONEY" then
     readTrade()
+    if trade and trade.side == "driver" then refresh() end
   elseif event == "TRADE_ACCEPT_UPDATE" then
     local mine, theirs = ...
     mine, theirs = tonumber(plain(mine)) or 0, tonumber(plain(theirs)) or 0
@@ -1259,11 +1458,15 @@ local function handle(event, ...)
       if mine == 1 and theirs == 1 then trade.both = true end
     end
     readTrade()
+    if trade and trade.side == "driver" then refresh() end
   elseif event == "TRADE_CLOSED" then
     tradeClosed()
   elseif event == "UI_INFO_MESSAGE" then
     local _, text = ...
     if trade and type(ERR_TRADE_COMPLETE) == "string" and text == ERR_TRADE_COMPLETE then trade.complete = true end
+  elseif event == "CHAT_MSG_CHANNEL_LIST" then
+    local text, _, _, name4, _, _, _, number8, name9 = ...
+    channelList(plain(text), plain(name4), plain(number8), plain(name9))
   elseif event == "GROUP_ROSTER_UPDATE" then
     if job then watchJob(GetTime()) end
   end
@@ -1282,6 +1485,7 @@ frame:RegisterEvent("PLAYER_TRADE_MONEY")
 frame:RegisterEvent("TRADE_ACCEPT_UPDATE")
 frame:RegisterEvent("TRADE_CLOSED")
 frame:RegisterEvent("UI_INFO_MESSAGE")
+frame:RegisterEvent("CHAT_MSG_CHANNEL_LIST")
 frame:RegisterEvent("GROUP_ROSTER_UPDATE")
 frame:SetScript("OnEvent", function(_, event, ...)
   local ok, err = pcall(handle, event, ...)
@@ -1316,6 +1520,12 @@ driver:SetScript("OnUpdate", function(_, dt)
       if windowOpen then refresh() end
     end
     if windowOpen then refreshList() end
+    if options and options:IsShown() then refreshOnlineText() end
+    -- the news in the status line goes after a while
+    if news and now - newsAt >= 12 then
+      news = nil
+      if windowOpen then refresh() end
+    end
     -- reports past their time no longer count: drop them
     local nowT = epoch()
     for customer, list in pairs(db.reports) do
@@ -1324,9 +1534,10 @@ driver:SetScript("OnUpdate", function(_, dt)
       end
       if next(list) == nil then db.reports[customer] = nil end
     end
+    -- the channel (everyone): joined after login, and joined again if the game gave it /1
+    if not channelId() and now - joinAt >= 15 then joinAt = now joinChannel() end
     if db.offering and isWarlock() then
       if now - advertAt >= ADVERT_EVERY then advertAt = now advertise() end
-      if not channelId() and now - joinAt >= 30 then joinAt = now joinChannel() end
     end
   end)
   if not ok then print("|cff9d5cffWWuber|r error: " .. tostring(err)) end
@@ -1351,6 +1562,7 @@ end
 local function command(msg)
   local text = tostring(msg or ""):match("^%s*(.-)%s*$")
   local low = text:lower()
+  news = nil   -- what the player just did comes before old news
   if low == "" then
     toggleWindow()
   elseif low == "status" then
