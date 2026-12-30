@@ -1,0 +1,12 @@
+<Ui xmlns="http://www.blizzard.com/wow/ui/">
+  <!-- No scripts here: the map canvas wires the mouse handlers itself and
+       calls OnLoad when it creates the pin (the same shape as RareNet's pin). -->
+  <Frame name="WWuberPinTemplate" mixin="WWuberPinMixin" enableMouse="true" virtual="true">
+    <Size x="24" y="24"/>
+    <Layers>
+      <Layer level="ARTWORK">
+        <Texture parentKey="Icon" setAllPoints="true"/>
+      </Layer>
+    </Layers>
+  </Frame>
+</Ui>
